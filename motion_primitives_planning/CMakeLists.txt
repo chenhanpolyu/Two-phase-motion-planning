@@ -15,16 +15,21 @@ endif()
 ## if COMPONENTS list like find_package(catkin REQUIRED COMPONENTS xyz)
 ## is used, also find other catkin packages
 find_package(catkin REQUIRED COMPONENTS
+  gazebo_msgs
   geometry_msgs
+  message_filters
   visualization_msgs
   nav_msgs
   roscpp
   rospy
+  sensor_msgs
   tf
+  tf2_ros
 )
 
 ## System dependencies are found with CMake's conventions
-# find_package(Boost REQUIRED COMPONENTS system)
+find_package(Boost REQUIRED)
+find_package(gazebo REQUIRED)
 
 
 ## Uncomment this if the package has a setup.py. This macro ensures
@@ -128,6 +133,7 @@ catkin_package(
 include_directories(
 # include
   ${catkin_INCLUDE_DIRS}
+  ${Boost_INCLUDE_DIRS}
 )
 
 ## Declare a C++ library
@@ -156,6 +162,17 @@ add_dependencies(nav2tf ${${PROJECT_NAME}_EXPORTED_TARGETS} ${catkin_EXPORTED_TA
 target_link_libraries(nav2tf
   ${catkin_LIBRARIES}
 )
+
+add_library(px4_flight_diagnostics SHARED src/px4_flight_diagnostics.cpp)
+set_target_properties(px4_flight_diagnostics PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
+add_dependencies(px4_flight_diagnostics ${catkin_EXPORTED_TARGETS})
+target_include_directories(px4_flight_diagnostics SYSTEM PRIVATE ${GAZEBO_INCLUDE_DIRS})
+target_link_libraries(px4_flight_diagnostics ${catkin_LIBRARIES} ${GAZEBO_LIBRARIES})
+
+add_library(px4_plane_propulsion SHARED src/px4_plane_propulsion.cpp)
+set_target_properties(px4_plane_propulsion PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
+target_include_directories(px4_plane_propulsion SYSTEM PRIVATE ${GAZEBO_INCLUDE_DIRS})
+target_link_libraries(px4_plane_propulsion ${GAZEBO_LIBRARIES})
 ## Rename C++ executable without prefix
 ## The above recommended prefix causes long target names, the following renames the
 ## target back to the shorter version for ease of user use
@@ -189,6 +206,10 @@ catkin_install_python(PROGRAMS
   scripts/verify_sphere_avoidance.py
   scripts/generate_horizontal_world.py
   scripts/verify_horizontal_avoidance.py
+  scripts/px4_sitl_world.py
+  scripts/px4_offboard_bridge.py
+  scripts/px4_level_flight_test.py
+  scripts/verify_px4_avoidance.py
   DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION}
 )
 
@@ -200,6 +221,9 @@ catkin_install_python(PROGRAMS
 
 ## Mark libraries for installation
 ## See http://docs.ros.org/melodic/api/catkin/html/howto/format1/building_libraries.html
+install(TARGETS px4_flight_diagnostics px4_plane_propulsion
+  LIBRARY DESTINATION ${CATKIN_PACKAGE_LIB_DESTINATION}
+)
 # install(TARGETS ${PROJECT_NAME}
 #   ARCHIVE DESTINATION ${CATKIN_PACKAGE_LIB_DESTINATION}
 #   LIBRARY DESTINATION ${CATKIN_PACKAGE_LIB_DESTINATION}
@@ -232,6 +256,17 @@ if(CATKIN_ENABLE_TESTING)
   )
   target_link_libraries(motion_primitives_3d_test ${catkin_LIBRARIES})
   add_dependencies(motion_primitives_3d_test ${catkin_EXPORTED_TARGETS})
+  catkin_add_gtest(px4_flight_envelope_test test/test_px4_flight_envelope.cpp)
+  catkin_add_gtest(px4_plane_propulsion_test test/test_px4_plane_propulsion.cpp)
+  if(TARGET px4_plane_propulsion_test)
+    set_target_properties(px4_plane_propulsion_test PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
+  endif()
+  catkin_add_nosetests(test/test_px4_offboard_bridge.py)
+  catkin_add_nosetests(test/test_px4_level_flight.py)
+  catkin_add_nosetests(test/test_fit_px4_response.py)
+  catkin_add_nosetests(test/test_fit_px4_deceleration.py)
+  catkin_add_nosetests(test/test_px4_avoidance.py)
+  catkin_add_nosetests(test/test_px4_sitl_world.py)
 endif()
 
 ## Add gtest based cpp test target and link libraries

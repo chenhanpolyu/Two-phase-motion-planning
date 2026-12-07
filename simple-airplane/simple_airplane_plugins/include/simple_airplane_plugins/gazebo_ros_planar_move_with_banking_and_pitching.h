@@ -27,6 +27,7 @@
 
 #include <boost/bind.hpp>
 #include <boost/thread.hpp>
+#include <chrono>
 #include <map>
 #include <cmath>
 #include <string>
@@ -58,9 +59,15 @@ namespace gazebo {
 
     private:
       void publishOdometry(double step_time);
+      void ReportFlightStatus(const ignition::math::Vector3d& position);
+      void ReportContacts();
 
       physics::ModelPtr parent_;
       event::ConnectionPtr update_connection_;
+      event::ConnectionPtr contact_connection_;
+      std::string contact_filter_;
+      std::map<unsigned int, common::Time> active_contacts_;
+      std::chrono::steady_clock::time_point next_flight_status_;
 
       boost::shared_ptr<ros::NodeHandle> rosnode_;
       ros::Publisher odometry_pub_;

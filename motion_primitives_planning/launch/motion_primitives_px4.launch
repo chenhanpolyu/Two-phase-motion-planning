@@ -1,0 +1,84 @@
+<?xml version="1.0"?>
+<launch>
+  <arg name="px4_dir" default="$(env HOME)/PX4-Autopilot"/>
+  <arg name="propulsion" default="stock" doc="Propulsion profile, stock or high_speed"/>
+  <arg name="calibrated_response" default="$(eval arg('propulsion') == 'high_speed')"
+       doc="Interpolate the measured high-speed response by calibrated airspeed"/>
+  <arg name="response_calibration_file"
+       default="$(find motion_primitives_planning)/launch/config/px4_response_calibration.yaml"/>
+  <arg name="scene" default="full" doc="full for the horizontal obstacle field, smoke for a single obstacle"/>
+  <arg name="gui" default="true"/>
+  <arg name="follow_plane" default="true" doc="Start the Gazebo GUI camera following the aircraft"/>
+  <arg name="rviz" default="true"/>
+  <arg name="verify" default="true"/>
+  <arg name="record_flight" default="true" doc="Record the PX4 flight and Gazebo aircraft contacts to a ROS bag"/>
+  <arg name="depth_camera" default="false" doc="Use the forward depth camera for point-cloud collision checks"/>
+  <arg name="depth_airspeed" default="30.0" doc="Cruise airspeed in m/s for the depth-camera demo"/>
+  <arg name="airspeed_max_ceiling" default="auto" doc="Cap for an automatic FW_AIRSPD_MAX increase in SITL. Auto uses the planner max_speed. Set a value in m/s, or zero to disable automatic increases."/>
+
+  <arg name="base_world" value="$(find simple_airplane_gazebo)/worlds/horizontal_obstacles.world"/>
+  <arg name="task_config" value="$(eval find('motion_primitives_planning') + '/launch/config/' + {'full': 'task_3d_horizontal.yaml', 'smoke': 'task_px4_smoke.yaml'}[arg('scene')])"/>
+  <arg name="camera_arg" value="$(eval '--camera' if arg('rviz') and not arg('depth_camera') else '')"/>
+  <arg name="depth_camera_arg" value="$(eval '--depth-camera' if arg('depth_camera') else '')"/>
+  <arg name="depth_record_topics" value="$(eval '/suav1/front_depth/depth/image_raw /suav1/front_depth/depth/camera_info /tf_static' if arg('depth_camera') else '')"/>
+  <arg name="follow_arg" value="$(eval '' if arg('follow_plane') else '--no-follow-plane')"/>
+  <arg name="diagnostics_arg" value="$(eval '--flight-diagnostics' if arg('record_flight') else '')"/>
+  <param name="/use_sim_time" value="true"/>
+  <param name="/gazebo/enable_ros_network" value="true"/>
+
+  <node name="gazebo" pkg="motion_primitives_planning" type="px4_sitl_world.py" required="true"
+        output="screen" args="gazebo --px4-dir '$(arg px4_dir)' --base-world '$(arg base_world)' --task-config '$(arg task_config)' --scene $(arg scene) --propulsion $(arg propulsion) $(arg camera_arg) $(arg depth_camera_arg) $(arg follow_arg) $(arg diagnostics_arg)"/>
+  <node if="$(arg gui)" name="gazebo_gui" pkg="motion_primitives_planning" type="px4_sitl_world.py"
+        output="screen" args="gui --px4-dir '$(arg px4_dir)'"/>
+  <node name="px4_sitl" pkg="motion_primitives_planning" type="px4_sitl_world.py" required="true"
+        output="screen" args="px4 --px4-dir '$(arg px4_dir)' --propulsion $(arg propulsion)"/>
+  <node if="$(arg record_flight)" name="record_px4_flight" pkg="rosbag" type="record"
+        output="screen" cwd="ROS_HOME"
+        args="--lz4 --output-name=$(anon px4_flight).bag
+              /clock /rosout /suav1/selected_trajectory /suav1/px4_flight_reference
+              /suav1/gazebo_ground_truth /suav1/gazebo_contacts
+              /suav1/odom /suav1/obs /suav1/goal /suav1/mavros/local_position/odom
+              /suav1/mavros/state /suav1/mavros/extended_state /suav1/mavros/vfr_hud
+              /suav1/mavros/imu/data_raw
+              /suav1/mavros/setpoint_raw/attitude /suav1/mavros/setpoint_raw/target_attitude $(arg depth_record_topics)"/>
+
+  <include file="$(find motion_primitives_planning)/launch/motion_primitives_test.launch">
+    <arg name="task_config" value="$(arg task_config)"/>
+    <arg name="px4_control" value="true"/>
+    <arg name="rviz_config"
+         value="$(eval find('motion_primitives_planning') + ('/launch/px4_depth_avoidance.rviz' if arg('depth_camera') else '/launch/mp_vertical_validation.rviz'))"/>
+    <arg name="gazebo_dynamic_obstacles" value="$(eval arg('scene') == 'full')"/>
+    <arg name="rviz" value="$(arg rviz)"/>
+  </include>
+
+  <group ns="suav1">
+    <param name="px4_flight_limits" type="str" value="waiting_for_mavros"/>
+    <param name="motion_primitive/use_depth_cloud" type="bool" value="$(arg depth_camera)"/>
+    <param if="$(arg depth_camera)" name="motion_primitive/V" type="double" value="$(arg depth_airspeed)"/>
+    <param if="$(arg depth_camera)" name="front_depth/tf_prefix" type="str" value=""/>
+    <node if="$(arg depth_camera)" pkg="tf2_ros" type="static_transform_publisher" name="front_depth_optical_tf"
+          args="0.60 0 0.03 -0.5 0.5 -0.5 0.5 suav1/base_link suav1/front_depth_optical_frame"/>
+    <param name="motion_primitive/px4_use_calibrated_response" type="bool" value="$(arg calibrated_response)"/>
+    <rosparam if="$(arg calibrated_response)" command="load" ns="motion_primitive" file="$(arg response_calibration_file)"/>
+    <include file="$(find mavros_launch)/launch/px4_fw.launch">
+      <arg name="fcu_url" value="udp://127.0.0.1:14540@127.0.0.1:14580"/>
+    </include>
+    <!-- Provide PX4's expected GCS heartbeat over the simulation loopback link. -->
+    <param name="mavros/conn/heartbeat_mav_type" value="GCS"/>
+    <node name="px4_offboard_bridge" pkg="motion_primitives_planning" type="px4_offboard_bridge.py"
+          required="true" output="screen">
+      <param name="model_name" value="suav1"/>
+      <param name="takeoff_altitude" value="18.0"/>
+      <param name="airspeed_max_ceiling" type="str" value="$(arg airspeed_max_ceiling)"/>
+    </node>
+    <node if="$(eval arg('verify') and arg('scene') == 'smoke')"
+          name="verify_px4_avoidance" pkg="motion_primitives_planning" type="verify_px4_avoidance.py"
+          output="screen">
+      <param name="model_name" value="suav1"/>
+      <param name="obstacle_name" value="px4_smoke_obstacle"/>
+    </node>
+    <node if="$(eval arg('verify') and arg('scene') == 'full')"
+          name="verify_horizontal_avoidance" pkg="motion_primitives_planning" type="verify_horizontal_avoidance.py"
+          output="screen"/>
+  </group>
+</launch>

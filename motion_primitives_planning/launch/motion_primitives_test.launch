@@ -1,6 +1,7 @@
 <?xml version="1.0"?>
 <launch>
 <arg name="gazebo_dynamic_obstacles" default="true"/>
+<arg name="px4_control" default="false"/>
 <arg name="primitive_config" default="$(find motion_primitives_planning)/launch/config/mp.yaml"/>
 <arg name="task_config" default="$(find motion_primitives_planning)/launch/config/task.yaml"/>
 <group ns="suav1">
@@ -10,6 +11,7 @@
     <param name="sphere_obstacles/num" value="0" type="int"/>
     <param name="horizontal_obstacles/num" value="0" type="int"/>
     <rosparam command="load" file="$(arg task_config)" />
+    <param name="motion_primitive/px4_control" type="bool" value="$(arg px4_control)" />
     <node pkg="motion_primitives_planning" type="motion_primitives_test" name="mp_test" output="screen">
     </node>
     <!-- Mirror the planner's dynamic obstacle markers into Gazebo. -->

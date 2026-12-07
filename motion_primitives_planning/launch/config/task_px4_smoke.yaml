@@ -1,0 +1,11 @@
+static_obstacles:
+  num: 1
+  height: 80.0
+  obs1: {x: 0.0, y: 0.0, r: 12.0, z: 40.0}
+
+dynamic_obstacles:
+  num: 0
+
+waypoints:
+  num: 1
+  wp1: {x: 140.0, y: 0.0, h: 22.0}

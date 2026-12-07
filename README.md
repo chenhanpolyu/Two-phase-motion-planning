@@ -18,7 +18,7 @@ The solid green line is the measured flight after adding six pillars directly on
 
 ## Features
 
-- Up to **203 candidate primitives** per planning cycle: 29 heading samples × 7 altitude layers.
+- Up to **203 candidate primitives per target airspeed** with 29 heading samples × 7 altitude layers.
 - Model-based trajectory rollouts with climb, descent, turning, and actuator response.
 - Collision checks for finite-height upright cylinders, spheres, oriented horizontal cylinders, and predicted moving obstacles.
 - One launch file starts Gazebo, RViz, the planner, and dynamic-obstacle synchronization.
@@ -51,7 +51,8 @@ sudo apt update
 sudo apt install -y build-essential git python3-yaml \
   ros-noetic-catkin ros-noetic-gazebo-ros-pkgs \
   ros-noetic-robot-state-publisher ros-noetic-xacro \
-  ros-noetic-rviz ros-noetic-tf ros-noetic-rostest
+  ros-noetic-rviz ros-noetic-tf ros-noetic-tf2-ros \
+  ros-noetic-message-filters ros-noetic-rostest
 ```
 
 Clone the repository **inside the `src` directory of a catkin workspace**:
@@ -59,7 +60,7 @@ Clone the repository **inside the `src` directory of a catkin workspace**:
 ```bash
 mkdir -p ~/two_phase_ws/src
 cd ~/two_phase_ws/src
-git clone https://github.com/HKPolyU-UAV/Two-phase-motion-planning.git
+git clone https://github.com/chenhanpolyu/Two-phase-motion-planning.git
 
 source /opt/ros/noetic/setup.bash
 cd ~/two_phase_ws
@@ -68,7 +69,7 @@ catkin_make -j2 \
 source devel/setup.bash
 ```
 
-The whitelist builds the four packages used by these demos. The retained `rosplane/` and `mavros_launch/` directories belong to the earlier integration and have additional dependencies, including ROSflight and MAVROS; they are not required for this quick start. Do not replace the whitelist with a whole-workspace build unless those dependencies are installed.
+This whitelist builds the four packages used by the bundled `simple-airplane` demos. For the PX4 demos, use the expanded whitelist below. The retained `rosplane/` integration separately requires ROSflight.
 
 The planner enables `-O2` for the default single-configuration build when no build type is specified. Explicit Debug/Release settings remain under your control. This matters when running the large obstacle field.
 
@@ -111,6 +112,121 @@ The original layout is preserved as a scene and uses the current 3D planner. The
 
 **Compatibility alias:** `motion_primitives_3d_spheres.launch` still opens the default full-area horizontal-cylinder scene, matching the previous workflow. Use `motion_primitives_3d_spheres_original.launch` to load the actual spheres.
 
+## PX4 and MAVROS simulation
+
+### Build the simulation dependencies
+
+Install ROS Noetic MAVROS and its GeographicLib datasets. The example assumes a binary ROS installation in `/opt/ros/noetic`. [PX4 ROS 1 MAVROS installation guide](https://px4.gitbook.io/px4-user-guide/robotics/ros/ros1/mavros_installation)
+
+```bash
+sudo apt install -y pkg-config python3-jinja2 python3-numpy \
+  ros-noetic-mavros ros-noetic-mavros-extras ros-noetic-rosbag
+sudo bash /opt/ros/noetic/lib/mavros/install_geographiclib_datasets.sh
+```
+
+The launch files use the PX4 v1.14 Gazebo Classic **Standard Plane**. The development checkout is based on `v1.14.3`. Install the PX4 build dependencies before compiling the Plane target. Use the existing checkout if you have already built it. [PX4 Ubuntu build setup](https://docs.px4.io/v1.14/en/dev_setup/dev_env_linux_ubuntu) · [Gazebo Classic Plane target](https://docs.px4.io/v1.14/en/sim_gazebo_classic/gazebo_vehicles#plane-fixed-wing)
+
+```bash
+git clone --recursive --branch v1.14.3 https://github.com/PX4/PX4-Autopilot.git ~/PX4-Autopilot
+cd ~/PX4-Autopilot
+bash Tools/setup/ubuntu.sh --no-nuttx
+DONT_RUN=1 make px4_sitl gazebo-classic_plane
+```
+
+Build the project, including the bundled MAVROS launch package and the Gazebo plugins for high-speed propulsion and flight diagnostics.
+
+```bash
+source /opt/ros/noetic/setup.bash
+cd ~/two_phase_ws
+catkin_make -j2 \
+  -DCATKIN_WHITELIST_PACKAGES="motion_primitives_planning;simple_airplane_plugins;simple_airplane_gazebo;simple_airplane_description;mavros_launch"
+source devel/setup.bash
+```
+
+The demos start PX4 SITL and Gazebo automatically. Pass `px4_dir:=/path/to/PX4-Autopilot` if your checkout is elsewhere. Run one launch at a time and use **Ctrl+C** to stop it before switching demos.
+
+### Map-based avoidance
+
+This mode checks trajectories against obstacle geometry from the scene configuration. `scene:=smoke` uses a single cylinder. `scene:=full` uses the full-area course.
+
+The cruise reference comes from `motion_primitive/V` in [mp.yaml](motion_primitives_planning/launch/config/mp.yaml), which currently ships at 60 m/s. For the stock propulsion example, set `V: 15.5` in that file before launching. For high-speed propulsion, set the desired cruise reference in the same file. The high-speed launch uses the bundled response calibration to interpolate the prediction model over 10–60 m/s CAS.
+
+```bash
+source ~/two_phase_ws/devel/setup.bash
+
+# Stock propulsion, single-obstacle check
+roslaunch motion_primitives_planning motion_primitives_px4.launch scene:=smoke propulsion:=stock
+
+# High-speed propulsion, full obstacle field
+roslaunch motion_primitives_planning motion_primitives_px4.launch scene:=full propulsion:=high_speed
+```
+
+Both propulsion profiles support both scenes. The Gazebo GUI starts in a chase view of `suav1`. Set `follow_plane:=false` for the free camera or `gui:=false rviz:=false` to run without the displays.
+
+The Plane takes off under PX4 runway control and then enters Offboard. The bridge aligns PX4's estimated position with the runway origin and shares the flight envelope with the planner. It sends attitude and throttle setpoints at 20 Hz from the planner's roll, flight-path angle, and airspeed references.
+
+The PX4 planner ranks candidates by cost and checks them in that order for sufficient clearance. It generates deceleration candidates when the normal batch misses the clearance threshold. If both batches miss it, it takes the highest-clearance collision-free candidate. See [mp.yaml](motion_primitives_planning/launch/config/mp.yaml) for the planning rate, sample counts, horizon, clearance, and speed adjustment settings.
+
+The single-obstacle verifier checks for a lateral bypass, adequate clearance and approach to the goal during armed Offboard flight. Read its result once it finishes.
+
+```bash
+rosparam get /suav1/verify_px4_avoidance/passed
+rosparam get /suav1/verify_px4_avoidance/summary
+```
+
+The full-area scene uses `/suav1/verify_horizontal_avoidance` for the same result parameter names. The validators observe the simulated flight independently of the planner.
+
+### Depth-camera avoidance
+
+The dedicated entry point uses high-speed propulsion. The default scenario is the single cylinder at a target of 30 m/s CAS. Use `scene:=full` to fly the full field and `airspeed` to set the target, which overrides `V` in `mp.yaml`.
+
+```bash
+# Single obstacle at 30 m/s CAS
+roslaunch motion_primitives_planning motion_primitives_px4_depth.launch
+
+# Full-area scene at 40 m/s CAS
+roslaunch motion_primitives_planning motion_primitives_px4_depth.launch scene:=full airspeed:=40
+```
+
+Gazebo's forward-facing sensor produces 600 × 200 depth images at 15 Hz in simulation time, with a 120° horizontal and 60° vertical field of view and a 200 m effective range. RViz can display the processed body-frame cloud on `/suav1/front_depth/points_body`. The planner transforms the candidate segments into the aircraft frame at capture time for collision checking. Each fresh cloud with an available capture pose triggers a planning update. `replan_frequency` applies to map-based runs only.
+
+Sampling, clearance and flight-envelope settings still come from [mp.yaml](motion_primitives_planning/launch/config/mp.yaml). Its commented `depth_cloud` block lists the optional point-cloud processing settings. The camera itself is configured by `add_front_depth_camera()` in [px4_sitl_world.py](motion_primitives_planning/scripts/px4_sitl_world.py).
+
+### Level-flight and calibration tests
+
+The following headless launches run in an empty world. The first measures stable level-flight airspeed at about 60 m altitude using the allowed throttle ceiling of `min(0.6, FW_THR_MAX)`. Read `Full-throttle level-flight result` in the terminal for the mean CAS, range and throttle.
+
+```bash
+roslaunch motion_primitives_planning px4_level_flight_test.launch propulsion:=high_speed
+
+# Roll and flight-path angle steps at 30 m/s CAS
+roslaunch motion_primitives_planning px4_level_flight_test.launch response_test:=true response_speed:=30
+
+# Two repeated deceleration steps from 40 to 30 m/s CAS
+roslaunch motion_primitives_planning px4_level_flight_test.launch deceleration_test:=true \
+  response_speed:=40 deceleration_speed:=30
+```
+
+The step tests record `px4_response_*.bag` under `ROS_HOME` (normally `~/.ros`) and report completion in the launch terminal. For batch calibration, run one sweep at a time from a sourced workspace.
+
+```bash
+planner_pkg="$(rospack find motion_primitives_planning)"
+
+# Fit roll and flight-path response at 10, 20, 30, 40, 50 and 60 m/s CAS
+bash "$planner_pkg/scripts/run_px4_response_sweep.sh"
+
+# Fit 30 → 20, 40 → 30, 50 → 40 and 60 → 50 m/s CAS reductions
+bash "$planner_pkg/scripts/run_px4_deceleration_sweep.sh"
+```
+
+Both sweeps use the default `~/PX4-Autopilot` checkout and accept an optional recording directory as their first argument. The response sweep updates [px4_response_calibration.yaml](motion_primitives_planning/launch/config/px4_response_calibration.yaml) after all six speed tests are fitted. The deceleration sweep writes `deceleration_calibration.yaml` into its recording directory for analysis. The planner's deceleration sampling step is configured by `deceleration_delta` in `mp.yaml`.
+
+### Avoidance flight recordings
+
+Both PX4 avoidance launches save a diagnostic bag named `px4_flight_*.bag` in `ROS_HOME` (normally `~/.ros`). Each run records the selected prediction, planner and MAVROS references, estimated and Gazebo aircraft motion, PX4 mode, and Gazebo contacts involving the aircraft. Gazebo contacts include both collision geometry names and contact points. The selected path header matches the reference timestamp, and each path point is stamped with its predicted simulation time. An empty path marks a planning cycle with no safe selection. Depth runs also record depth images, camera intrinsics and static TF.
+
+Stop the launch with Ctrl+C after the event to finalize the bag. Use `record_flight:=false` to disable recording.
+
 ## Configuration and world generation
 
 | Location | Purpose |
@@ -151,7 +267,7 @@ catkin_make motion_primitives_3d_test -j2
 rostest motion_primitives_planning motion_primitives_3d.test
 ```
 
-The current suite contains **19 tests**, covering 3D sampling, finite obstacle geometry, oriented cylinders, trajectory collision checks, visualization, and vertical avoidance behavior.
+The suite covers 3D sampling, finite obstacle geometry, oriented cylinders, depth-frame synchronization, trajectory collision checks, visualization, and vertical avoidance behavior.
 
 Horizontal-cylinder presets enable a read-only observer by default. After playback has completed the validation route, inspect:
 
@@ -179,12 +295,14 @@ Keep the planner and simulator plugin together when adapting this interface to a
 ## Troubleshooting
 
 - **“Launch file not found”:** source the intended workspace's `devel/setup.bash`, then check `rospack find motion_primitives_planning`. Running from a `src` directory alone does not select a ROS workspace.
-- **Nothing moves:** click Gazebo's Play button, or launch with `paused:=false`. Nodes using simulation time wait while physics is paused.
+- **Nothing moves in the bundled `simple-airplane` scenes:** click Gazebo's Play button or launch with `paused:=false`. The PX4 demos start playback automatically and wait for PX4 telemetry and takeoff readiness.
 - **Unexpected scene or duplicated aircraft:** stop the previous launch completely, then start one combined scene. The supplied worlds already contain `suav1`.
 - **Obstacle changes appear only in RViz:** regenerate the matching static world and restart. Confirm that the dynamic-obstacle bridge is running for moving models.
 - **Slow large scenes:** use the default optimized build or an explicit Release build; try `gui:=false rviz:=false` to separate planning cost from rendering cost.
 
 ## Repository layout and attribution
+
+This fork is based on [HKPolyU-UAV/Two-phase-motion-planning](https://github.com/HKPolyU-UAV/Two-phase-motion-planning).
 
 ```text
 motion_primitives_planning/   Planner, scene configurations, validators, and tests

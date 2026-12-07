@@ -22,7 +22,9 @@
  */
 
 #include "../include/simple_airplane_plugins/gazebo_ros_planar_move_with_banking_and_pitching.h"
-#include <chrono>
+#include <iomanip>
+#include <limits>
+#include <sstream>
 #include <thread>
 #include <string>
 
@@ -30,10 +32,37 @@ using namespace std;
 
 namespace gazebo
 {
+  namespace
+  {
+    double DistanceToCylinder(const ignition::math::Vector3d& position,
+        const ignition::math::Pose3d& cylinder, double radius, double length)
+    {
+      // Cylinders are oriented along their local Z axis, including horizontal rods.
+      const auto local = cylinder.Rot().RotateVectorReverse(position - cylinder.Pos());
+      const double radial_gap = std::max(0.0, std::hypot(local.X(), local.Y()) - radius);
+      const double axial_gap = std::max(0.0, std::abs(local.Z()) - length / 2.0);
+      return std::hypot(radial_gap, axial_gap);
+    }
+
+    double DistanceToSphere(const ignition::math::Vector3d& position,
+        const ignition::math::Vector3d& center, double radius)
+    {
+      return std::max(0.0, position.Distance(center) - radius);
+    }
+  }
 
   GazeboRosPlanarMoveWithBankingAndPitching1::GazeboRosPlanarMoveWithBankingAndPitching1() {}
 
-  GazeboRosPlanarMoveWithBankingAndPitching1::~GazeboRosPlanarMoveWithBankingAndPitching1() {}
+  GazeboRosPlanarMoveWithBankingAndPitching1::~GazeboRosPlanarMoveWithBankingAndPitching1()
+  {
+    contact_connection_.reset();
+    if (!contact_filter_.empty())
+    {
+      const auto world = parent_->GetWorld();
+      if (world && world->Physics())
+        world->Physics()->GetContactManager()->RemoveFilter(contact_filter_);
+    }
+  }
 
   // Load the controller
   void GazeboRosPlanarMoveWithBankingAndPitching1::Load(physics::ModelPtr parent,
@@ -161,6 +190,21 @@ namespace gazebo
       event::Events::ConnectWorldUpdateBegin(
           boost::bind(&GazeboRosPlanarMoveWithBankingAndPitching1::UpdateChild, this));
 
+    // Keep contact feedback for the aircraft even without a contact viewer.
+    std::map<std::string, physics::CollisionPtr> aircraft_collisions;
+    for (const auto& link : parent_->GetLinks())
+      for (const auto& collision : link->GetCollisions())
+        aircraft_collisions.emplace(collision->GetScopedName(), collision);
+    if (!aircraft_collisions.empty())
+    {
+      const std::string filter = parent_->GetScopedName() + "::flight_status";
+      auto* manager = parent_->GetWorld()->Physics()->GetContactManager();
+      if (!manager->CreateFilter(filter, aircraft_collisions).empty())
+      {
+        contact_filter_ = filter;
+        contact_connection_ = event::Events::ConnectWorldUpdateEnd([this] { ReportContacts(); });
+      }
+    }
 
     initial_time_ = false;
     k_ = 1.86f;
@@ -204,9 +248,6 @@ namespace gazebo
     // ignition::math::Vector3d tmp_C_x(cosf(sigma), sinf(sigma), 0.0f);
     // gamma = atan2f(fabsf(Vel_dir.Z()), tmp_C_x.Dot(Vel_dir));
     // gamma = Vel_dir.Z() > 0.0f? -gamma : gamma;
-    std::cout << "sigma:" << sigma << std::endl;
-    std::cout << "gamma:" << gamma << std::endl;
-
     /* dynamic states */
     double C_L_att, C_D_att;
     // C_L_att = 0.1f*sinf(attack_) + 0.42f;//2.0f*sinf(attack_) + 1.0f;//9.81f/(k_*cosf(attack_)*V*V + 0.01f);
@@ -239,22 +280,13 @@ namespace gazebo
       last_sim_time_ = sim_time;
     } else {
       double dt = (sim_time - last_sim_time_).Double();
-      // std::cout << "dt: " << dt << std::endl;
       attack_ += d_attack * dt;
-      std::cout << "d attack: " << d_attack << std::endl;
-      std::cout << "attack: " << attack_ << std::endl;
       w_roll_ += d_w_roll * dt;
-      std::cout << "d roll: " << d_w_roll << std::endl;
       T_ += d_T * dt;
-      std::cout << "T: " << T_ << std::endl;
-      std::cout << "d V: " << d_V << std::endl;
       V += d_V * dt;
-      std::cout << "V: " << V << std::endl;
       gamma += d_gamma * dt;
-      std::cout << "d gamma: " << d_gamma << std::endl;
       sigma += d_sigma * dt;
       sigma_rate = d_sigma;
-      std::cout << "d sigma: " << d_sigma << std::endl;
       last_sim_time_ = sim_time;
     }
 
@@ -270,7 +302,6 @@ namespace gazebo
     Vel_dir.Z() = sinf(gamma);
 
     pose.Rot() = ignition::math::Quaterniond(roll, pitch, yaw);
-    std::cout << roll << ", " << pitch << ", " << yaw << std::endl;
     ignition::math::Vector3d Vel_new;
     Vel_new.X() = Vel_dir.X()*V;
     Vel_new.Y() = Vel_dir.Y()*V;
@@ -288,6 +319,90 @@ namespace gazebo
       if (seconds_since_last_update > (1.0 / odometry_rate_)) {
         publishOdometry(seconds_since_last_update);
         last_odom_publish_time_ = current_time;
+      }
+    }
+    ReportFlightStatus(pose.Pos());
+  }
+
+  void GazeboRosPlanarMoveWithBankingAndPitching1::ReportFlightStatus(
+      const ignition::math::Vector3d& position)
+  {
+    const auto now = std::chrono::steady_clock::now();
+    if (now < next_flight_status_) return;
+    next_flight_status_ = now + std::chrono::seconds(1);
+
+    double nearest_distance = std::numeric_limits<double>::infinity();
+    physics::ModelPtr nearest_obstacle;
+    for (const auto& model : parent_->GetWorld()->Models())
+    {
+      if (model == parent_) continue;
+      for (const auto& link : model->GetLinks())
+      {
+        for (const auto& collision : link->GetCollisions())
+        {
+          const auto shape = collision->GetShape();
+          double distance;
+          if (const auto cylinder = boost::dynamic_pointer_cast<physics::CylinderShape>(shape))
+            distance = DistanceToCylinder(position, collision->WorldPose(),
+                cylinder->GetRadius(), cylinder->GetLength());
+          else if (const auto sphere = boost::dynamic_pointer_cast<physics::SphereShape>(shape))
+            distance = DistanceToSphere(position, collision->WorldPose().Pos(), sphere->GetRadius());
+          else
+            continue;
+
+          if (distance < nearest_distance)
+          {
+            nearest_distance = distance;
+            nearest_obstacle = model;
+          }
+        }
+      }
+    }
+
+    std::ostringstream status;
+    status << std::fixed << std::setprecision(1) << "Flight [" << parent_->GetName()
+           << "] | position (x,y,z)=(" << position.X() << ", " << position.Y()
+           << ", " << position.Z() << ") m | airspeed=" << V << " m/s | nearest obstacle=";
+    if (nearest_obstacle)
+      status << nearest_distance << " m (" << nearest_obstacle->GetName() << ")";
+    else
+      status << "none";
+    ROS_INFO_STREAM_NAMED("flight_status", status.str());
+  }
+
+  void GazeboRosPlanarMoveWithBankingAndPitching1::ReportContacts()
+  {
+    const auto world = parent_->GetWorld();
+    const auto now = world->SimTime();
+    // Group brief contact interruptions with the current collision.
+    const common::Time contact_gap(0.5);
+    for (auto it = active_contacts_.begin(); it != active_contacts_.end();)
+    {
+      if (now < it->second || now - it->second >= contact_gap)
+        it = active_contacts_.erase(it);
+      else
+        ++it;
+    }
+
+    const auto* manager = world->Physics()->GetContactManager();
+    for (unsigned int i = 0; i < manager->GetContactCount(); ++i)
+    {
+      const auto* contact = manager->GetContact(i);
+      if (contact->count == 0) continue;
+      const auto first = contact->collision1->GetModel();
+      const auto second = contact->collision2->GetModel();
+      const auto other = first == parent_ ? second : second == parent_ ? first : nullptr;
+      if (!other || other == parent_) continue;
+
+      const auto entry = active_contacts_.emplace(other->GetId(), now);
+      entry.first->second = now;
+      if (entry.second)
+      {
+        const auto position = parent_->WorldPose().Pos();
+        ROS_WARN_NAMED("flight_status",
+            "Collision [%s] with %s | position (x,y,z)=(%.1f, %.1f, %.1f) m | airspeed=%.1f m/s",
+            parent_->GetName().c_str(), other->GetName().c_str(),
+            position.X(), position.Y(), position.Z(), V);
       }
     }
   }

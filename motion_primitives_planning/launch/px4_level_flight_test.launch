@@ -1,0 +1,44 @@
+<?xml version="1.0"?>
+<launch>
+  <arg name="px4_dir" default="$(env HOME)/PX4-Autopilot"/>
+  <arg name="propulsion" default="high_speed" doc="Propulsion profile, high_speed or stock"/>
+  <arg name="response_test" default="false" doc="Record a roll and flight-path step test"/>
+  <arg name="deceleration_test" default="false" doc="Record two level-flight speed reductions"/>
+  <arg name="response_speed" default="30.0" doc="Target calibrated airspeed in m/s for the step test"/>
+  <arg name="deceleration_speed" default="$(eval arg('response_speed') - 10.0)"
+       doc="Lower calibrated airspeed in m/s for each speed reduction"/>
+  <arg name="record_steps" value="$(eval arg('response_test') or arg('deceleration_test'))"/>
+  <arg name="flight_diagnostics" value="$(eval '--flight-diagnostics' if arg('record_steps') else '')"/>
+  <param name="/use_sim_time" value="true"/>
+  <param name="/gazebo/enable_ros_network" value="true"/>
+
+  <node name="gazebo" pkg="motion_primitives_planning" type="px4_sitl_world.py"
+        required="true" output="screen" args="gazebo --px4-dir '$(arg px4_dir)' --scene empty --propulsion $(arg propulsion) $(arg flight_diagnostics)"/>
+  <node name="px4_sitl" pkg="motion_primitives_planning" type="px4_sitl_world.py"
+        required="true" output="screen" args="px4 --px4-dir '$(arg px4_dir)' --propulsion $(arg propulsion)"/>
+
+  <node if="$(arg record_steps)" name="record_px4_response" pkg="rosbag" type="record"
+        output="screen" cwd="ROS_HOME"
+        args="--lz4 --output-name=$(anon px4_response).bag
+              /clock /rosout /suav1/px4_flight_reference /suav1/odom /suav1/gazebo_ground_truth
+              /suav1/mavros/local_position/odom /suav1/mavros/vfr_hud /suav1/mavros/state
+              /suav1/mavros/setpoint_raw/attitude /suav1/mavros/setpoint_raw/target_attitude"/>
+
+  <group ns="suav1">
+    <rosparam command="load" file="$(find motion_primitives_planning)/launch/config/mp.yaml"/>
+    <param name="motion_primitive/V" value="$(eval arg('response_speed') if arg('record_steps') else 15.5)" type="double"/>
+    <param if="$(arg record_steps)" name="motion_primitive/max_speed"
+           value="$(eval max(45.0, arg('response_speed') * 1.2))" type="double"/>
+    <include file="$(find mavros_launch)/launch/px4_fw.launch">
+      <arg name="fcu_url" value="udp://127.0.0.1:14540@127.0.0.1:14580"/>
+    </include>
+    <param name="mavros/conn/heartbeat_mav_type" value="GCS"/>
+    <node name="px4_level_flight_test" pkg="motion_primitives_planning" type="px4_level_flight_test.py"
+          required="true" output="screen">
+      <param name="takeoff_altitude" value="18.0"/>
+      <param name="response_test" value="$(arg response_test)" type="bool"/>
+      <param name="deceleration_test" value="$(arg deceleration_test)" type="bool"/>
+      <param name="deceleration_speed" value="$(arg deceleration_speed)" type="double"/>
+    </node>
+  </group>
+</launch>

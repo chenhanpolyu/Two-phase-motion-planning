@@ -1,0 +1,44 @@
+Panels:
+  - Class: rviz/Displays
+    Name: Displays
+Visualization Manager:
+  Class: ""
+  Displays:
+    - Class: rviz/PointCloud2
+      Color: 82; 196; 223
+      Color Transformer: FlatColor
+      Enabled: true
+      Name: Forward depth cloud
+      Size (Pixels): 3
+      Style: Points
+      Topic: /suav1/front_depth/points_body
+    - Class: rviz/Path
+      Color: 245; 178; 62
+      Enabled: true
+      Line Style: Billboards
+      Line Width: 0.3
+      Name: Selected trajectory
+      Topic: /suav1/selected_trajectory
+    - Class: rviz/Marker
+      Enabled: true
+      Marker Topic: /suav1/goal
+      Name: Goal
+    - Class: rviz/Axes
+      Enabled: true
+      Length: 4
+      Name: Aircraft body frame
+      Reference Frame: suav1/base_link
+  Global Options:
+    Background Color: 26; 31; 40
+    Fixed Frame: world
+  Views:
+    Current:
+      Class: rviz/ThirdPersonFollower
+      Distance: 65
+      Focal Point:
+        X: 25
+        Y: 0
+        Z: 0
+      Pitch: 0.55
+      Target Frame: suav1/base_link
+      Yaw: 3.05

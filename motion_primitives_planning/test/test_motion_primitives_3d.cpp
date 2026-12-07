@@ -10,8 +10,84 @@
 #include <vector>
 
 #include "../src/motion_primitives.h"
+#include "../src/depth_obstacle_geometry.h"
 
 namespace {
+
+TEST(DepthPlanningTrigger, DeliversAnImageOnceItsCapturePoseIsAvailable) {
+  ros::Time::init();
+  ros::CallbackQueue queue;
+  tf2::BufferCore buffer;
+  tf2_ros::MessageFilter<sensor_msgs::Image> filter(buffer, "", 4, &queue);
+  filter.setTargetFrames({"world", "aircraft"});
+  std::vector<ros::Time> ready_frames;
+  filter.registerCallback([&](const sensor_msgs::ImageConstPtr& image) {
+    ready_frames.push_back(image->header.stamp);
+  });
+
+  geometry_msgs::TransformStamped camera;
+  camera.header.frame_id = "aircraft";
+  camera.child_frame_id = "camera_optical";
+  camera.transform.rotation.w = 1.0;
+  ASSERT_TRUE(buffer.setTransform(camera, "test", true));
+
+  geometry_msgs::TransformStamped aircraft;
+  aircraft.header.frame_id = "world";
+  aircraft.header.stamp = ros::Time(9);
+  aircraft.child_frame_id = "aircraft";
+  aircraft.transform.rotation.w = 1.0;
+  ASSERT_TRUE(buffer.setTransform(aircraft, "test"));
+
+  sensor_msgs::ImagePtr image(new sensor_msgs::Image);
+  image->header.frame_id = camera.child_frame_id;
+  image->header.stamp = ros::Time(10);
+  filter.add(image);
+  queue.callAvailable();
+  EXPECT_TRUE(ready_frames.empty());
+
+  aircraft.header.stamp = ros::Time(11);
+  ASSERT_TRUE(buffer.setTransform(aircraft, "test"));
+  queue.callAvailable();
+  EXPECT_EQ((std::vector<ros::Time>{image->header.stamp}), ready_frames);
+
+  aircraft.header.stamp = ros::Time(12);
+  ASSERT_TRUE(buffer.setTransform(aircraft, "test"));
+  queue.callAvailable();
+  EXPECT_EQ(1u, ready_frames.size());
+}
+
+TEST(DepthObstacleGeometry, ProjectsOpticalDepthWithinTheRadialRange) {
+  const depth_obstacle_geometry::Intrinsics camera{100.f, 100.f, 300.f, 100.f};
+  obstacle_geometry::Vector point{};
+  ASSERT_TRUE(camera.project(350, 75, 20.f, 200.f, point));
+  EXPECT_FLOAT_EQ(10.f, point.x);
+  EXPECT_FLOAT_EQ(-5.f, point.y);
+  EXPECT_FLOAT_EQ(20.f, point.z);
+  EXPECT_FALSE(camera.project(400, 100, 150.f, 200.f, point));
+  EXPECT_FALSE(camera.project(300, 100, std::numeric_limits<float>::quiet_NaN(), 200.f, point));
+}
+
+TEST(DepthObstacleGeometry, SweepsTheTrajectoryBetweenSamplesInTheCaptureBodyFrame) {
+  using depth_obstacle_geometry::transform_point;
+  const tf::Transform world_from_body(tf::createQuaternionFromYaw(M_PI / 2),
+                                      tf::Vector3(100., 20., 50.));
+  const depth_obstacle_geometry::BodyCloud cloud({{12.f, 0.f, 0.f}}, 1.f, 0.f);
+  const auto body_from_world = world_from_body.inverse();
+  const auto start = transform_point(body_from_world, {100.f, 20.f, 50.f});
+  const auto end = transform_point(body_from_world, {100.f, 40.f, 50.f});
+  float clearance = 1.f;
+  EXPECT_TRUE(cloud.check_segment(start, end, 2.f, clearance));
+  clearance = 1.f;
+  EXPECT_FALSE(cloud.check_segment({0.f, 2.f, 0.f}, {20.f, 2.f, 0.f}, 2.f, clearance));
+  EXPECT_NEAR(.5f, clearance, .005f);
+}
+
+TEST(DepthObstacleGeometry, VoxelizationRetainsCoverageAtCellEdges) {
+  const depth_obstacle_geometry::BodyCloud cloud({{10.01f, .01f, .01f}, {10.99f, .99f, .99f}}, .1f, 1.f);
+  EXPECT_EQ(1u, cloud.points().size());
+  float clearance = 1.f;
+  EXPECT_TRUE(cloud.check_segment({0.f, .01f, .01f}, {20.f, .01f, .01f}, .5f, clearance));
+}
 
 struct Point3 {
   double x, y, z;
@@ -228,6 +304,74 @@ TEST_F(MotionPrimitives3D, LibrarySpansThreeDimensions) {
   EXPECT_GT(volume, 1.0) << "Candidate endpoints are still coplanar";
 }
 
+TEST(MotionPrimitiveSpeed, UsesFixedCruiseSpeedOffsetAndRespectsTheMinimum) {
+  EXPECT_FLOAT_EQ(50.f, MotionPrimitives::decelerated_target_speed(60.f, 10.f, 30.f));
+  EXPECT_FLOAT_EQ(30.f, MotionPrimitives::decelerated_target_speed(35.f, 10.f, 30.f));
+  EXPECT_FLOAT_EQ(30.f, MotionPrimitives::decelerated_target_speed(30.f, 10.f, 30.f));
+  EXPECT_FLOAT_EQ(60.f, MotionPrimitives::decelerated_target_speed(60.f, 0.f, 30.f));
+  EXPECT_FLOAT_EQ(60.f, MotionPrimitives::decelerated_target_speed(60.f, -10.f, 30.f));
+}
+
+TEST(MotionPrimitiveSpeed, AddsOneAccelerationStepAndClampsAtTheScheduledTarget) {
+  EXPECT_FLOAT_EQ(47.f, MotionPrimitives::acceleration_target_speed(60.f, 37.f, 10.f, 20.f));
+  EXPECT_FLOAT_EQ(60.f, MotionPrimitives::acceleration_target_speed(60.f, 56.f, 10.f, 20.f));
+  EXPECT_FLOAT_EQ(40.f, MotionPrimitives::acceleration_target_speed(40.f, 37.f, 10.f, 20.f));
+}
+
+TEST(MotionPrimitiveSpeed, StepsDownAfterConsecutiveHighBankSelections) {
+  MotionPrimitives::TargetAirspeedSchedule schedule;
+  const auto observe = [&](float roll) { schedule.record_selection(60.f, 10.f, 35.f, roll, .61f, 3); };
+  EXPECT_FLOAT_EQ(60.f, schedule.target(60.f));
+  observe(.60f);
+  observe(-.60f);
+  EXPECT_FLOAT_EQ(60.f, schedule.target(60.f));
+  observe(.60f);
+  EXPECT_FLOAT_EQ(50.f, schedule.target(60.f));
+  for (int i = 0; i < 3; ++i) observe(.60f);
+  EXPECT_FLOAT_EQ(40.f, schedule.target(60.f));
+  for (int i = 0; i < 3; ++i) observe(.60f);
+  EXPECT_FLOAT_EQ(35.f, schedule.target(60.f));
+  observe(0.f);
+  EXPECT_FLOAT_EQ(60.f, schedule.target(60.f));
+}
+
+TEST(MotionPrimitiveSampling, DeduplicatesOnlyIdenticalPx4CommandsInOriginalOrder) {
+  const auto primitive = [](float roll, float gamma, float airspeed, float sample_height) {
+    MotionPrimitives::pr_t result;
+    result.w_roll_c = roll;
+    result.gamma_c = gamma;
+    result.wp.V = airspeed;
+    result.wp.h = sample_height;
+    return result;
+  };
+  std::vector<MotionPrimitives::pr_t> library{
+      primitive(.6f, 0.f, 60.f, 1.f),
+      primitive(-.6f, 0.f, 60.f, 2.f),
+      primitive(.6f, 0.f, 50.f, 3.f),
+      primitive(.6f, 0.f, 60.f, 4.f),
+      primitive(.6f, .01f, 60.f, 5.f),
+      primitive(std::nextafter(.6f, 1.f), 0.f, 60.f, 6.f),
+      primitive(-.6f, 0.f, 60.f, 7.f),
+  };
+  MotionPrimitives::deduplicate_px4_library(library);
+  std::vector<float> retained;
+  for (const auto& candidate : library) retained.push_back(candidate.wp.h);
+  EXPECT_EQ((std::vector<float>{1.f, 2.f, 3.f, 5.f, 6.f}), retained);
+}
+
+TEST_F(MotionPrimitives3D, NormalLibraryContainsOnlyTheAccelerationTarget) {
+  nh_->setParam("motion_primitive/min_speed", 12.0);
+  nh_->setParam("motion_primitive/deceleration_delta", 10.0);
+  nh_->setParam("motion_primitive/V", 35.0);
+  auto mp = planner();
+  auto initial = state();
+  initial.V = 13.0;
+  const auto library = mp->generate_library(initial);
+  constexpr std::size_t per_speed = 29u * 7u;
+  ASSERT_EQ(per_speed, library.size());
+  for (const auto &candidate : library) EXPECT_FLOAT_EQ(23.f, candidate.wp.V);
+}
+
 TEST_F(MotionPrimitives3D, FiniteCylinderAllowsClearanceAboveAndBelow) {
   cylinder(25.0, -10.0, 20.0, 5.0, 10.0);
   auto mp = planner();
@@ -235,6 +379,71 @@ TEST_F(MotionPrimitives3D, FiniteCylinderAllowsClearanceAboveAndBelow) {
   EXPECT_FALSE(mp->collision_check(25.0, -10.0, 5.0));
   EXPECT_FALSE(mp->collision_check(25.0, -10.0, 35.0));
   EXPECT_FALSE(mp->collision_check(50.0, -10.0, 20.0));
+}
+
+TEST_F(MotionPrimitives3D, Px4MeasuresClearanceInsideTheOriginalMargin) {
+  nh_->setParam("motion_primitive/px4_control", true);
+  cylinder(25.0, -10.0, 20.0, 5.0, 10.0);
+  auto mp = planner();
+  const auto measure = [&](float point_x, bool collides) {
+    float clearance = 1;
+    EXPECT_EQ(collides, mp->collision_check(point_x, -10.0f, 20.0f, 0.0f, clearance));
+    return clearance;
+  };
+
+  EXPECT_FLOAT_EQ(measure(32.0f, false), 1.f);
+  EXPECT_LT(measure(31.0f, false), 1.f);
+  EXPECT_FLOAT_EQ(measure(30.5f, false), .5f);
+  EXPECT_FLOAT_EQ(measure(30.125f, false), .125f);
+  measure(30.0f, true);
+}
+
+TEST(MotionPrimitiveSelection, StopsAtFirstSufficientClearanceInCostOrder) {
+  std::vector<std::size_t> checked;
+  std::vector<MotionPrimitives::rollout_t> paths(4);
+  paths[2].collision = true;
+  paths[0].min_clearance_fraction = .8f;
+  const auto check = [&](std::size_t i) -> const MotionPrimitives::rollout_t& {
+    checked.push_back(i);
+    return paths[i];
+  };
+  EXPECT_EQ(3u, MotionPrimitives::select_px4_candidate({{1.f, 2}, {2.f, 0}, {3.f, 3}, {4.f, 1}}, check));
+  EXPECT_EQ((std::vector<std::size_t>{2, 0, 3}), checked);
+}
+
+TEST(MotionPrimitiveSelection, ReturnsHighestSafeClearanceWhenNoneMeetsThreshold) {
+  std::vector<MotionPrimitives::rollout_t> paths(4);
+  paths[0].min_clearance_fraction = .2f;
+  paths[1].min_clearance_fraction = .9f;
+  paths[2].min_clearance_fraction = .9f;
+  paths[3].collision = true;
+  const auto check = [&](std::size_t i) -> const MotionPrimitives::rollout_t& { return paths[i]; };
+  EXPECT_EQ(2u, MotionPrimitives::select_px4_candidate({{1.f, 0}, {2.f, 2}, {3.f, 1}, {4.f, 3}}, check));
+  EXPECT_EQ(std::numeric_limits<std::size_t>::max(),
+            MotionPrimitives::select_px4_candidate({{1.f, 3}}, check));
+}
+
+TEST(MotionPrimitiveSelection, GeneratesBrakingOnlyAfterNormalClearanceFails) {
+  using Choice = MotionPrimitives::TrajectoryChoice;
+  int generated = 0;
+  const auto slower = [&](float clearance) {
+    ++generated;
+    Choice choice;
+    choice.clearance = clearance;
+    choice.primitive.wp.V = 40.f;
+    return choice;
+  };
+  Choice normal;
+  normal.clearance = 1.f;
+  normal.primitive.wp.V = 50.f;
+  const auto safe = MotionPrimitives::select_speed_batch(normal, [&] { return slower(1.f); });
+  EXPECT_EQ(0, generated);
+  EXPECT_FLOAT_EQ(50.f, safe.primitive.wp.V);
+  normal.clearance = .5f;
+  EXPECT_FLOAT_EQ(40.f, MotionPrimitives::select_speed_batch(normal, [&] { return slower(1.f); }).primitive.wp.V);
+  EXPECT_FLOAT_EQ(40.f, MotionPrimitives::select_speed_batch(normal, [&] { return slower(.8f); }).primitive.wp.V);
+  EXPECT_FLOAT_EQ(50.f, MotionPrimitives::select_speed_batch(normal, [&] { return slower(.2f); }).primitive.wp.V);
+  EXPECT_EQ(3, generated);
 }
 
 TEST_F(MotionPrimitives3D, DynamicCollisionUsesFuturePositionAndHeight) {
@@ -447,6 +656,65 @@ TEST_F(MotionPrimitives3D, RolloutDetectsHorizontalRodBetweenClearEndpoints) {
   EXPECT_FALSE(mp->collision_check(end.pos[0], end.pos[1], end.h));
   EXPECT_TRUE(trajectory.collision);
   EXPECT_GE(mp->evaluate_motion_primitive(initial, library.front()), 10000.0);
+}
+
+TEST_F(MotionPrimitives3D, AdaptiveStepsKeepSpatialSpacingAtDifferentSpeeds) {
+  nh_->setParam("motion_primitive/vertical_clearance", 3.5);
+  auto mp = planner();
+  for (float speed : {10.0f, 20.0f}) {
+    auto initial = state();
+    initial.V = speed;
+    const auto path = mp->rollout_motion_primitive(initial, mp->generate_library(initial).front());
+    ASSERT_GE(path.states.size(), 2u);
+    ASSERT_EQ(path.states.size(), path.times.size());
+    EXPECT_FLOAT_EQ(path.times[1], 3.5f / speed);
+    EXPECT_FLOAT_EQ(path.times.back(), 3.f);
+    EXPECT_NEAR(std::hypot(path.states[1].pos[0] - initial.pos[0],
+                           path.states[1].pos[1] - initial.pos[1]), 3.5, 1e-4);
+  }
+}
+
+TEST_F(MotionPrimitives3D, DetectsThinPillarBetweenAdaptiveSamples) {
+  nh_->setParam("motion_primitive/vertical_clearance", 3.5);
+  nh_->setParam("motion_primitive/num", 1);
+  nh_->setParam("motion_primitive/vertical_num", 1);
+  cylinder(1.75, 0.0, 20.0, 0.10, 10.0);
+  auto mp = planner();
+  const auto initial = state();
+  const auto path = mp->rollout_motion_primitive(initial, mp->generate_library(initial).front());
+  ASSERT_GE(path.states.size(), 2u);
+  EXPECT_FALSE(mp->collision_check(initial.pos[0], initial.pos[1], initial.h));
+  EXPECT_FALSE(mp->collision_check(path.states[1].pos[0], path.states[1].pos[1], path.states[1].h));
+  EXPECT_TRUE(path.collision);
+}
+
+TEST(MotionPrimitiveCollision, SweptCheckDetectsThinHorizontalRodWithClearSamples) {
+  const obstacle_geometry::Shape rod{{0, 0, 0}, .05f, 10.f, 3.5f, 3.5f, 0.f, 1.f};
+  const obstacle_geometry::Vector start{-1.75f, 0.f, 0.f}, end{1.75f, 0.f, 0.f};
+  float clearance = 1.f;
+  EXPECT_FALSE(obstacle_geometry::check_point(rod, start, true, clearance));
+  EXPECT_FALSE(obstacle_geometry::check_point(rod, end, true, clearance));
+  EXPECT_TRUE(obstacle_geometry::check_segment(rod, start, end, 0.f, true, clearance));
+}
+
+TEST_F(MotionPrimitives3D, IndexIncludesMotionIntoThePredictionRange) {
+  nh_->setParam("motion_primitive/vertical_clearance", 3.5);
+  nh_->setParam("motion_primitive/num", 1);
+  nh_->setParam("motion_primitive/vertical_num", 1);
+  nh_->setParam("dynamic_obstacles/num", 1);
+  nh_->setParam("dynamic_obstacles/dyn_obs1/x", 1.75);
+  nh_->setParam("dynamic_obstacles/dyn_obs1/y", -10.0);
+  nh_->setParam("dynamic_obstacles/dyn_obs1/z", 20.0);
+  nh_->setParam("dynamic_obstacles/dyn_obs1/height", 10.0);
+  nh_->setParam("dynamic_obstacles/dyn_obs1/r", 0.15);
+  nh_->setParam("dynamic_obstacles/dyn_obs1/type", "linear");
+  nh_->setParam("dynamic_obstacles/dyn_obs1/direction", 90.0);
+  nh_->setParam("dynamic_obstacles/dyn_obs1/velocity", 10.0 * 15.5 / 1.75);
+  auto mp = planner();
+  const auto initial = state();
+  const auto path = mp->rollout_motion_primitive(initial, mp->generate_library(initial).front());
+  ASSERT_GE(path.states.size(), 2u);
+  EXPECT_TRUE(path.collision);
 }
 
 TEST_F(MotionPrimitives3D, RolloutDetectsSphereBetweenClearEndpoints) {
